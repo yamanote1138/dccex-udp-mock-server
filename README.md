@@ -4,19 +4,23 @@ A mock DCC-EX command station that speaks the DCC-EX native protocol over UDP. I
 
 ## Requirements
 
-[uv](https://docs.astral.sh/uv/) — no other installation needed. Dependencies are declared inline in the script.
+[uv](https://docs.astral.sh/uv/) — no other installation needed. Dependencies and Python version are managed via `pyproject.toml`.
 
 ## Quick start
 
 ```bash
-uv run dccex_cli.py
+uv sync       # one-time: create .venv and install dependencies
+uv run dccex  # start the TUI
 ```
+
+`uv run dccex` will auto-sync if dependencies are out of date, so the explicit `uv sync` is optional after the first run.
 
 | Key | Action |
 |---|---|
 | `Ctrl+S` | Start / stop the server |
 | `Ctrl+H` | Toggle help panel |
 | `Ctrl+Q` | Quit |
+| `Up` / `Down` | Walk back / forward through submitted command history |
 
 Type `start` or press `Ctrl+S` to bring the server up. Once running, DCC-EX commands (`<s>`, `<1>`, `<t 3 64 1>`, etc.) can be typed directly into the input field and injected into the server.
 
@@ -118,9 +122,50 @@ Turn off all tracks.
 **Example:** `<t 3 64 1>` — loco 3, half speed, forward  
 **Example:** `<t 42 -1 1>` — emergency stop loco 42
 
+The legacy 4-argument form `<t REGISTER CAB SPEED DIRECTION>` is also accepted; the register slot is parsed and discarded.
+
 **Response:** `<T CAB SPEED DIRECTION>`
 
 The async broadcast uses a DCC speed byte: `bit7=direction, bits6-0=speed step` where step 1 = e-stop.
+
+---
+
+### `<F CAB FUNC STATE>` — Set loco function
+
+| Param | Type | Range | Notes |
+|---|---|---|---|
+| `CAB` | int | 1–9999 | DCC loco address |
+| `FUNC` | int | 0–28 | Function number (F0 = headlight) |
+| `STATE` | int | 0 or 1 | 1 = on, 0 = off |
+
+**Example:** `<F 3 0 1>` — turn on F0 (headlight) for loco 3
+**Example:** `<F 3 0 0>` — turn off F0
+
+**Response:** *(none — silent on unicast, like the real CS)*
+
+**Broadcast:** `<l CAB 0 SPEEDBYTE FUNCTIONS>` — updated function bitmask is broadcast to all clients.
+
+The `FUNCTIONS` token is a 29-bit bitmask: bit `n` = state of `Fn`.
+
+---
+
+### `<f CAB BYTE1 [BYTE2]>` — Set loco function (legacy)
+
+The raw DCC function-group instruction byte form, per NMRA S-9.2.1. Older clients (and JMRI in some configurations) emit this rather than `<F>`. Only the function bits addressed by the byte are rewritten; other functions retain their state.
+
+| `BYTE1` range | Group | Function bits in `BYTE1` |
+|---|---|---|
+| `0x80`–`0x9F` (128–159) | F0–F4 | bit 4 = F0 (FL), bit 3 = F4, bit 2 = F3, bit 1 = F2, bit 0 = F1 |
+| `0xB0`–`0xBF` (176–191) | F5–F8 | bits 0–3 = F5, F6, F7, F8 |
+| `0xA0`–`0xAF` (160–175) | F9–F12 | bits 0–3 = F9, F10, F11, F12 |
+| `0xDE` (222) + `BYTE2` | F13–F20 | `BYTE2` bits 0–7 = F13–F20 |
+| `0xDF` (223) + `BYTE2` | F21–F28 | `BYTE2` bits 0–7 = F21–F28 |
+
+**Example:** `<f 3 130>` — `130 = 0x82`, group 1, F2 on, all others in group 1 off (turns F0/headlight off, F2 on, leaves F5+ alone).
+
+**Response:** *(none)*
+
+**Broadcast:** `<l CAB 0 SPEEDBYTE FUNCTIONS>`
 
 ---
 

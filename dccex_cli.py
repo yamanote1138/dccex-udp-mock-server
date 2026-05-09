@@ -2,13 +2,8 @@
 """
 DCC-EX UDP Demo Server — Interactive TUI
 
-Usage:  uv run dccex_cli.py
+Usage:  uv run dccex
 """
-
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["textual"]
-# ///
 
 import logging
 import os
@@ -147,6 +142,71 @@ def handle_command(raw: bytes) -> tuple[Reply, Bcast]:
             reply     = f"<T {cab} {loco['speed']} {loco['direction']}>"
             broadcast = f"<l {cab} 0 {sb} {loco['functions']}>"
             return reply, broadcast
+        except ValueError:
+            return "<X>", None
+
+    # ── Function set (modern: <F CAB FUNC STATE>) ────────────────────────────
+    # FUNC 0-28, STATE 0|1. Real CS replies silently and broadcasts the
+    # updated <l> token.
+    if op == "F":
+        try:
+            if len(params) != 3:
+                return "<X>", None
+            cab, func, value = int(params[0]), int(params[1]), int(params[2])
+            if not (0 <= func <= 28):
+                return "<X>", None
+            loco = state.throttles.setdefault(cab, {"speed": 0, "direction": 1, "functions": 0})
+            if value:
+                loco["functions"] |= (1 << func)
+            else:
+                loco["functions"] &= ~(1 << func)
+            sb = _speed_byte(loco["speed"], loco["direction"])
+            return None, f"<l {cab} 0 {sb} {loco['functions']}>"
+        except ValueError:
+            return "<X>", None
+
+    # ── Function set (legacy: <f CAB BYTE [BYTE2]>) ──────────────────────────
+    # Raw DCC function-group instruction byte (NMRA S-9.2.1):
+    #   100x xxxx  Group 1  F0(FL)=bit4 F4=bit3 F3=bit2 F2=bit1 F1=bit0
+    #   1011 xxxx  Group 2  F5..F8  = bits 0..3
+    #   1010 xxxx  Group 3  F9..F12 = bits 0..3
+    #   1101 1110 + BYTE2   F13..F20 = byte2 bits 0..7
+    #   1101 1111 + BYTE2   F21..F28 = byte2 bits 0..7
+    # Only the addressed Fn bits in `functions` are rewritten; others survive.
+    if op == "f":
+        try:
+            if not (2 <= len(params) <= 3):
+                return "<X>", None
+            cab = int(params[0])
+            b1  = int(params[1]) & 0xFF
+            b2  = (int(params[2]) & 0xFF) if len(params) == 3 else None
+
+            if 0x80 <= b1 <= 0x9F:                    # Group 1: F0..F4
+                mask = 0x1F
+                new  =  ((b1 >> 4) & 1) << 0          # F0
+                new |=  ((b1 >> 0) & 1) << 1          # F1
+                new |=  ((b1 >> 1) & 1) << 2          # F2
+                new |=  ((b1 >> 2) & 1) << 3          # F3
+                new |=  ((b1 >> 3) & 1) << 4          # F4
+            elif 0xB0 <= b1 <= 0xBF:                  # Group 2: F5..F8
+                mask = 0xF << 5
+                new  = (b1 & 0x0F) << 5
+            elif 0xA0 <= b1 <= 0xAF:                  # Group 3: F9..F12
+                mask = 0xF << 9
+                new  = (b1 & 0x0F) << 9
+            elif b1 == 0xDE and b2 is not None:       # F13..F20
+                mask = 0xFF << 13
+                new  = b2 << 13
+            elif b1 == 0xDF and b2 is not None:       # F21..F28
+                mask = 0xFF << 21
+                new  = b2 << 21
+            else:
+                return "<X>", None
+
+            loco = state.throttles.setdefault(cab, {"speed": 0, "direction": 1, "functions": 0})
+            loco["functions"] = (loco["functions"] & ~mask) | new
+            sb = _speed_byte(loco["speed"], loco["direction"])
+            return None, f"<l {cab} 0 {sb} {loco['functions']}>"
         except ValueError:
             return "<X>", None
 
@@ -404,6 +464,8 @@ HELP_RUNNING = """\
   [yellow]<=> [/yellow]                  JOIN prog track to main
   [yellow]<c>[/yellow]                   Current draw (mA) on MAIN
   [yellow]<t CAB SPD DIR>[/yellow]       Throttle  SPD 0-126  -1=e-stop  DIR 1=fwd 0=rev
+  [yellow]<F CAB FN STATE>[/yellow]      Set function (modern)  FN 0-28  STATE 1=on 0=off
+  [yellow]<f CAB B1 [B2]>[/yellow]       Set function (legacy)  raw DCC instruction byte(s)
   [yellow]<- CAB>[/yellow]               Forget / release loco
   [yellow]<T>[/yellow]                   List all turnouts
   [yellow]<T id>[/yellow]                Query single turnout
@@ -461,6 +523,8 @@ class DccexApp(App):
         Binding("ctrl+s", "toggle_server", "Start/Stop"),
         Binding("ctrl+h", "toggle_help",   "Help"),
         Binding("ctrl+q", "quit",          "Quit"),
+        Binding("up",     "history_prev",  "History prev", show=False),
+        Binding("down",   "history_next",  "History next", show=False),
     ]
 
     TITLE = "DCC-EX UDP Demo Server"
@@ -468,6 +532,15 @@ class DccexApp(App):
     def __init__(self):
         super().__init__()
         self.server: DCCEXUdpServer | None = None
+        self._ui_thread_id: int | None = None
+        # Shell-style command history. _index is the current position when
+        # walking back through history; None means "not navigating, the input
+        # holds an in-progress draft." _draft preserves whatever the user had
+        # typed before pressing Up so it can be restored when they walk past
+        # the newest entry.
+        self._history: list[str] = []
+        self._history_index: int | None = None
+        self._history_draft: str = ""
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -479,6 +552,7 @@ class DccexApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
+        self._ui_thread_id = threading.get_ident()
         self.query_one("#cmd", Input).focus()
         self._refresh_status()
         _file_logger.info("=== session started (pid %d) ===", os.getpid())
@@ -532,12 +606,19 @@ class DccexApp(App):
     # ── Log ───────────────────────────────────────────────────────────────────
 
     def _on_server_event(self, kind: str, detail: str, addr: tuple | None) -> None:
+        # Server callbacks come from two places: background threads
+        # (recv_loop, clock_loop) and — when the user injects a command via
+        # the input bar — the UI thread itself, through server.execute().
+        # call_from_thread raises if invoked from the UI thread, so dispatch
+        # directly when we're already on it.
+        on_ui = threading.get_ident() == self._ui_thread_id
+        dispatch = (lambda fn, *a: fn(*a)) if on_ui else self.call_from_thread
         if kind == "clock":
-            self.call_from_thread(self._refresh_status)
+            dispatch(self._refresh_status)
             return
-        self.call_from_thread(self.add_log, kind, detail, addr)
+        dispatch(self.add_log, kind, detail, addr)
         if kind in ("connect", "broadcast"):
-            self.call_from_thread(self._refresh_status)
+            dispatch(self._refresh_status)
 
     def add_log(self, kind: str, detail: str, addr: tuple | None) -> None:
         log = self.query_one("#log", RichLog)
@@ -554,7 +635,39 @@ class DccexApp(App):
         line = event.value.strip()
         event.input.clear()
         if line:
+            # Collapse consecutive duplicates, like bash with HISTCONTROL=ignoredups
+            if not self._history or self._history[-1] != line:
+                self._history.append(line)
+            self._history_index = None
+            self._history_draft = ""
             self._handle_command(line)
+
+    # ── Command history (Up/Down) ─────────────────────────────────────────────
+
+    def action_history_prev(self) -> None:
+        if not self._history:
+            return
+        inp = self.query_one("#cmd", Input)
+        if self._history_index is None:
+            self._history_draft = inp.value
+            self._history_index = len(self._history) - 1
+        elif self._history_index > 0:
+            self._history_index -= 1
+        inp.value = self._history[self._history_index]
+        inp.cursor_position = len(inp.value)
+
+    def action_history_next(self) -> None:
+        if self._history_index is None:
+            return
+        inp = self.query_one("#cmd", Input)
+        if self._history_index < len(self._history) - 1:
+            self._history_index += 1
+            inp.value = self._history[self._history_index]
+        else:
+            inp.value = self._history_draft
+            self._history_index = None
+            self._history_draft = ""
+        inp.cursor_position = len(inp.value)
 
     def _handle_command(self, line: str) -> None:
         running = self.server is not None and self.server.is_running
@@ -620,7 +733,7 @@ class DccexApp(App):
         _file_logger.info("=== session ended ===")
 
 
-LOCK_FILE = Path("/tmp/dccex_cli.lock")
+LOCK_FILE = Path(__file__).with_suffix(".lock")
 
 def _acquire_lock() -> bool:
     if LOCK_FILE.exists():
@@ -640,10 +753,14 @@ def _release_lock() -> None:
     except FileNotFoundError:
         pass
 
-if __name__ == "__main__":
+def main() -> None:
     if not _acquire_lock():
         sys.exit(1)
     try:
         DccexApp().run()
     finally:
         _release_lock()
+
+
+if __name__ == "__main__":
+    main()
